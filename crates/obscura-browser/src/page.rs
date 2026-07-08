@@ -555,20 +555,32 @@ impl Page {
         // 16 is well above the per-host pool ceiling most browsers use
         // and matches what real Chrome does for a given origin.
         use futures::StreamExt as _;
-        let fetch_stream = futures::stream::iter(fetch_futures)
+        let mut fetch_stream = futures::stream::iter(fetch_futures)
             .buffer_unordered(16);
-        let fetch_results = match tokio::time::timeout_at(
-            script_deadline,
-            fetch_stream.collect::<Vec<_>>(),
-        ).await {
-            Ok(results) => results,
-            Err(_) => {
-                tracing::warn!(
-                    "execute_scripts: fetch deadline reached, some scripts may not have loaded"
-                );
-                Vec::new()
+        // Reserve a slice of the script budget for execution. The fetch phase
+        // used to run against the full script deadline with an all-or-nothing
+        // collect(): one black-holed <script src> (a tarpitting middlebox or
+        // WAF) timed out the whole collect, discarding every script that DID
+        // fetch, and left the execute loop already past its deadline, so
+        // inline scripts were skipped too. The page went blank with no JS
+        // error. Draining incrementally keeps completed fetches, and the
+        // reserve guarantees inline plus fetched scripts still get a turn.
+        let fetch_reserve_ms = (script_deadline_ms / 4).min(2_000);
+        let fetch_deadline =
+            script_deadline - tokio::time::Duration::from_millis(fetch_reserve_ms);
+        let mut fetch_results = Vec::new();
+        loop {
+            match tokio::time::timeout_at(fetch_deadline, fetch_stream.next()).await {
+                Ok(Some(result)) => fetch_results.push(result),
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::warn!(
+                        "execute_scripts: fetch deadline reached, some scripts may not have loaded"
+                    );
+                    break;
+                }
             }
-        };
+        }
 
         let mut fetched: std::collections::HashMap<usize, (String, String, obscura_net::Response)> = std::collections::HashMap::new();
         for result in fetch_results {
@@ -577,6 +589,17 @@ impl Page {
                 // (no in-band meta-charset for JS).
                 let code = obscura_net::decode_non_html(&resp.body, resp.content_type());
                 fetched.insert(idx, (url, code, resp));
+            }
+        }
+
+        // Name the scripts that will not execute so a hung or failed
+        // subresource is diagnosable from the log.
+        for (idx, url) in &resolved {
+            if !fetched.contains_key(idx) {
+                tracing::warn!(
+                    "execute_scripts: script not executed (fetch failed or timed out): {}",
+                    url
+                );
             }
         }
 
